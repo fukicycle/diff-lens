@@ -3,22 +3,34 @@ import { CsvRow, ParsedFile, ComparisonConfig, DiffRow, RowStatus, CellChange, C
 
 export const parseCsv = (file: File): Promise<ParsedFile> => {
   return new Promise((resolve, reject) => {
+    let rowCount = 0;
+    let headers: string[] = [];
+
     Papa.parse(file, {
       header: true,
       skipEmptyLines: 'greedy',
+      worker: true,
       transformHeader: (h) => h.trim(),
+      step: (results) => {
+        const row = results.data as CsvRow;
+        if (!headers.length) {
+          headers = results.meta.fields || [];
+        }
+
+        const hasAnyValue = Object.values(row).some((val) => (val || '').trim() !== '');
+        if (hasAnyValue) {
+          rowCount++;
+        }
+      },
       complete: (results) => {
         if (results.errors.length > 0) {
           console.warn("CSV Parsing warnings:", results.errors);
         }
-        // Filter out rows that are completely empty or just whitespace
-        const data = (results.data as CsvRow[]).filter(row => 
-          Object.values(row).some(val => val && val.trim() !== '')
-        );
         resolve({
           name: file.name,
-          data: data,
-          headers: results.meta.fields || [],
+          file,
+          rowCount,
+          headers: headers.length > 0 ? headers : (results.meta.fields || []),
         });
       },
       error: (error) => {
@@ -54,6 +66,45 @@ const areValuesEqual = (val1: string | undefined, val2: string | undefined, fuzz
   return false;
 };
 
+const normalize = (value: string | undefined): string => (value || '').trim();
+
+const MAX_STORED_RESULTS = 20000;
+
+const parseCsvByStep = (
+  file: File,
+  onRow: (row: CsvRow, rowIndex: number) => void,
+): Promise<void> => {
+  return new Promise((resolve, reject) => {
+    let rowIndex = 0;
+    let processed = 0;
+    const UI_YIELD_EVERY = 2000;
+
+    Papa.parse(file, {
+      header: true,
+      skipEmptyLines: 'greedy',
+      worker: true,
+      transformHeader: (h) => h.trim(),
+      step: (results, parser) => {
+        const row = results.data as CsvRow;
+        const hasAnyValue = Object.values(row).some((val) => (val || '').trim() !== '');
+        if (!hasAnyValue) {
+          return;
+        }
+
+        onRow(row, rowIndex++);
+        processed++;
+
+        if (processed % UI_YIELD_EVERY === 0) {
+          parser.pause();
+          setTimeout(() => parser.resume(), 0);
+        }
+      },
+      complete: () => resolve(),
+      error: (error) => reject(error),
+    });
+  });
+};
+
 export const compareCsvData = async (
   file1: ParsedFile, // Base / Old
   file2: ParsedFile, // Target / New
@@ -61,122 +112,155 @@ export const compareCsvData = async (
   onProgress: (progress: number, message: string) => void
 ): Promise<{ diffs: DiffRow[]; stats: ComparisonStats }> => {
   const { keyColumns, compareColumns, fuzzyNumberMatch } = config;
-  
+
   const diffs: DiffRow[] = [];
-  
-  // Use a Map of Queues to handle duplicate keys (FIFO matching)
-  // Key -> Array of rows
-  const file1Map = new Map<string, CsvRow[]>();
-  
-  const totalOperations = file1.data.length + file2.data.length;
-  const CHUNK_SIZE = 2000; // Yield every 2000 rows to keep UI responsive
 
-  // Indexing File 1
-  for (let i = 0; i < file1.data.length; i++) {
-    const row = file1.data[i];
+  const file1Map = new Map<string, string[][]>();
+  const totalOperations = Math.max(1, file1.rowCount + file2.rowCount);
+  let processedOps = 0;
+  let resultTruncated = false;
+
+  const pushDiff = (diff: DiffRow) => {
+    if (diff.status === RowStatus.IDENTICAL) {
+      return;
+    }
+
+    if (diffs.length < MAX_STORED_RESULTS) {
+      diffs.push(diff);
+      return;
+    }
+
+    resultTruncated = true;
+  };
+
+  const buildDisplayRow = (
+    key: string,
+    compareValues: string[]
+  ): CsvRow => {
+    const row: CsvRow = {};
+    const keyValues = key.split('::');
+    keyColumns.forEach((col, index) => {
+      row[col] = keyValues[index] || '';
+    });
+    compareColumns.forEach((col, index) => {
+      row[col] = compareValues[index] || '';
+    });
+    return row;
+  };
+
+  onProgress(0, '元ファイルを逐次インデックス中...');
+  await parseCsvByStep(file1.file, (row, rowIndex) => {
     const key = generateRowKey(row, keyColumns);
-    if (!file1Map.has(key)) {
-      file1Map.set(key, []);
+    const compareValues = compareColumns.map((col) => normalize(row[col]));
+    const bucket = file1Map.get(key);
+    if (bucket) {
+      bucket.push(compareValues);
+    } else {
+      file1Map.set(key, [compareValues]);
     }
-    file1Map.get(key)!.push(row);
 
-    if (i % CHUNK_SIZE === 0) {
-      const progress = Math.round((i / totalOperations) * 100);
-      onProgress(Math.min(99, progress), `元ファイルをインデックス中 (${i}/${file1.data.length})...`);
-      await new Promise(r => setTimeout(r, 0));
+    processedOps++;
+    if (rowIndex % 2000 === 0) {
+      const progress = Math.round((processedOps / totalOperations) * 100);
+      onProgress(Math.min(45, progress), `元ファイルをインデックス中 (${processedOps}/${file1.rowCount})...`);
     }
-  }
+  });
 
-  // Reverse arrays to use pop() (O(1)) instead of shift() (O(N))
-  file1Map.forEach((rows) => rows.reverse());
+  let identicalCount = 0;
+  let addedCount = 0;
+  let modifiedCount = 0;
 
-  // Iterate file 2 (Check for Added and Modified)
-  for (let i = 0; i < file2.data.length; i++) {
-    const row2 = file2.data[i];
+  onProgress(46, '比較先ファイルを逐次比較中...');
+  await parseCsvByStep(file2.file, (row2, rowIndex) => {
     const key = generateRowKey(row2, keyColumns);
-    const rows1 = file1Map.get(key);
-    
-    // Generate a unique ID for the diff row
-    const uniqueId = `${key}_${i}_${Math.random().toString(36).substr(2, 5)}`;
+    const bucket = file1Map.get(key);
+    const row2CompareValues = compareColumns.map((col) => normalize(row2[col]));
+    const uniqueId = `${key}_${rowIndex}_${Math.random().toString(36).slice(2, 7)}`;
 
-    if (!rows1 || rows1.length === 0) {
-      // Added
-      diffs.push({
+    if (!bucket || bucket.length === 0) {
+      addedCount++;
+      pushDiff({
         id: uniqueId,
         status: RowStatus.ADDED,
         data: row2,
       });
     } else {
-      // Match with the next available row from file 1 (FIFO)
-      const row1 = rows1.pop()!; 
-
-      // Check for modifications
-      const changes: CellChange[] = [];
-      
-      compareColumns.forEach((col) => {
-        const val1 = row1[col];
-        const val2 = row2[col];
-        
-        if (!areValuesEqual(val1, val2, fuzzyNumberMatch)) {
-          changes.push({
-            column: col,
-            oldValue: val1 || '',
-            newValue: val2 || '',
-          });
+      let exactMatchIndex = -1;
+      for (let index = 0; index < bucket.length; index++) {
+        const candidate = bucket[index];
+        const isExact = compareColumns.every((_, colIndex) =>
+          areValuesEqual(candidate[colIndex], row2CompareValues[colIndex], fuzzyNumberMatch)
+        );
+        if (isExact) {
+          exactMatchIndex = index;
+          break;
         }
-      });
+      }
 
-      if (changes.length > 0) {
-        diffs.push({
+      if (exactMatchIndex >= 0) {
+        bucket.splice(exactMatchIndex, 1);
+        identicalCount++;
+      } else {
+        const oldValues = bucket.pop() || [];
+        const changes: CellChange[] = compareColumns
+          .map((column, colIndex) => ({
+            column,
+            oldValue: oldValues[colIndex] || '',
+            newValue: row2CompareValues[colIndex] || '',
+          }))
+          .filter((change) => !areValuesEqual(change.oldValue, change.newValue, fuzzyNumberMatch));
+
+        modifiedCount++;
+        pushDiff({
           id: uniqueId,
           status: RowStatus.MODIFIED,
           data: row2,
           changes,
         });
-      } else {
-        diffs.push({
-          id: uniqueId,
-          status: RowStatus.IDENTICAL,
-          data: row2,
-        });
+      }
+
+      if (bucket.length === 0) {
+        file1Map.delete(key);
       }
     }
 
-    if (i % CHUNK_SIZE === 0) {
-      const currentOp = file1.data.length + i;
-      const progress = Math.round((currentOp / totalOperations) * 100);
-      onProgress(Math.min(99, progress), `行を比較中 (${i}/${file2.data.length})...`);
-      await new Promise(r => setTimeout(r, 0));
+    processedOps++;
+    if (rowIndex % 2000 === 0) {
+      const progress = Math.round((processedOps / totalOperations) * 100);
+      onProgress(Math.min(90, progress), `比較中 (${Math.min(rowIndex + 1, file2.rowCount)}/${file2.rowCount})...`);
     }
-  }
+  });
 
-  // Check for Removed (Keys in File 1 that were not matched/consumed)
-  onProgress(99, '削除された行を確認中...');
-  await new Promise(r => setTimeout(r, 0));
-
-  let removedCheckCount = 0;
+  onProgress(91, '削除行を集計中...');
+  let removedCount = 0;
+  let removedLoopCounter = 0;
   for (const [key, rows] of file1Map) {
-    rows.forEach((row1, index) => {
-      diffs.push({
-        id: `${key}_removed_${index}_${Math.random().toString(36).substr(2, 5)}`,
+    for (let i = 0; i < rows.length; i++) {
+      removedCount++;
+      pushDiff({
+        id: `${key}_removed_${i}_${Math.random().toString(36).slice(2, 7)}`,
         status: RowStatus.REMOVED,
-        data: row1,
+        data: buildDisplayRow(key, rows[i]),
       });
-    });
-    
-    removedCheckCount++;
-    if (removedCheckCount % CHUNK_SIZE === 0) {
-      await new Promise(r => setTimeout(r, 0));
+    }
+
+    removedLoopCounter++;
+    if (removedLoopCounter % 1000 === 0) {
+      onProgress(95, '削除行を集計中...');
     }
   }
 
-  // Calculate Stats
+  const total = identicalCount + addedCount + modifiedCount + removedCount;
+
   const stats: ComparisonStats = {
-    total: diffs.length,
-    identical: diffs.filter(d => d.status === RowStatus.IDENTICAL).length,
-    added: diffs.filter(d => d.status === RowStatus.ADDED).length,
-    removed: diffs.filter(d => d.status === RowStatus.REMOVED).length,
-    modified: diffs.filter(d => d.status === RowStatus.MODIFIED).length,
+    total,
+    identical: identicalCount,
+    added: addedCount,
+    removed: removedCount,
+    modified: modifiedCount,
+    displayed: diffs.length,
+    resultTruncated,
+    identicalRowsOmitted: identicalCount > 0,
   };
 
   onProgress(100, '完了！');
@@ -215,4 +299,5 @@ export const exportDiffToCsv = (diffs: DiffRow[], allHeaders: string[]) => {
   document.body.appendChild(link);
   link.click();
   document.body.removeChild(link);
+  URL.revokeObjectURL(url);
 };

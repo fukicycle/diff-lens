@@ -58,7 +58,7 @@ export const FileUpload: React.FC<FileUploadProps> = ({ onFilesParsed }) => {
           </button>
           <FileSpreadsheet className="w-12 h-12 text-success mb-3 mx-auto" />
           <h3 className="font-semibold text-slate-900 truncate max-w-[200px] mx-auto">{file.name}</h3>
-          <p className="text-sm text-slate-500">{file.data.length} 行</p>
+          <p className="text-sm text-slate-500">{file.rowCount} 行</p>
           <p className="text-xs text-slate-400 mt-1">{file.headers.length} カラム</p>
         </div>
       ) : (

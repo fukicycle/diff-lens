@@ -100,7 +100,7 @@ export const ComparisonResult: React.FC<ComparisonResultProps> = ({ diffs, stats
         <div className="flex flex-col md:flex-row justify-between items-start md:items-center gap-4">
           <div>
             <h2 className="text-2xl font-bold text-slate-900">比較結果</h2>
-            <p className="text-slate-500 text-sm">全 {stats.total} 行</p>
+            <p className="text-slate-500 text-sm">全 {stats.total} 行（表示中 {stats.displayed} 行）</p>
           </div>
           <div className="flex gap-3">
             <Button variant="outline" onClick={onReset} className="gap-2">
@@ -164,6 +164,17 @@ export const ComparisonResult: React.FC<ComparisonResultProps> = ({ diffs, stats
             className="w-full md:w-1/3 px-4 py-2 border border-slate-300 rounded-lg focus:ring-2 focus:ring-primary focus:border-transparent outline-none"
           />
         </div>
+
+        {(stats.identicalRowsOmitted || stats.resultTruncated) && (
+          <div className="rounded-lg border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-800">
+            {stats.identicalRowsOmitted && (
+              <p>巨大CSV対応のため、一致行（IDENTICAL）はメモリ節約のため保持せず件数のみ集計しています。</p>
+            )}
+            {stats.resultTruncated && (
+              <p>表示件数が上限に達したため、一部の差分行は表示を省略しています（統計値は全件集計済み）。</p>
+            )}
+          </div>
+        )}
       </div>
 
       {/* Table - Scrollable Area */}

@@ -4,7 +4,8 @@ export interface CsvRow {
 
 export interface ParsedFile {
   name: string;
-  data: CsvRow[];
+  file: File;
+  rowCount: number;
   headers: string[];
 }
 
@@ -40,6 +41,9 @@ export interface ComparisonStats {
   added: number;
   removed: number;
   modified: number;
+  displayed: number;
+  resultTruncated: boolean;
+  identicalRowsOmitted: boolean;
 }
 
 export type AppStep = 'UPLOAD' | 'CONFIG' | 'RESULT';
