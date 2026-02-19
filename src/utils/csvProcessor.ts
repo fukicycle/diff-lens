@@ -1,5 +1,6 @@
 import Papa from 'papaparse';
 import { CsvRow, ParsedFile, ComparisonConfig, DiffRow, RowStatus, CellChange, ComparisonStats } from '../types';
+import { appendDiffRows, createComparisonSession } from './diffStore';
 
 export const parseCsv = (file: File): Promise<ParsedFile> => {
   return new Promise((resolve, reject) => {
@@ -9,7 +10,6 @@ export const parseCsv = (file: File): Promise<ParsedFile> => {
     Papa.parse(file, {
       header: true,
       skipEmptyLines: 'greedy',
-      worker: true,
       transformHeader: (h) => h.trim(),
       step: (results) => {
         const row = results.data as CsvRow;
@@ -68,11 +68,9 @@ const areValuesEqual = (val1: string | undefined, val2: string | undefined, fuzz
 
 const normalize = (value: string | undefined): string => (value || '').trim();
 
-const MAX_STORED_RESULTS = 20000;
-
 const parseCsvByStep = (
   file: File,
-  onRow: (row: CsvRow, rowIndex: number) => void,
+  onRow: (row: CsvRow, rowIndex: number) => void | Promise<void>,
 ): Promise<void> => {
   return new Promise((resolve, reject) => {
     let rowIndex = 0;
@@ -82,7 +80,6 @@ const parseCsvByStep = (
     Papa.parse(file, {
       header: true,
       skipEmptyLines: 'greedy',
-      worker: true,
       transformHeader: (h) => h.trim(),
       step: (results, parser) => {
         const row = results.data as CsvRow;
@@ -91,12 +88,35 @@ const parseCsvByStep = (
           return;
         }
 
-        onRow(row, rowIndex++);
-        processed++;
+        const currentIndex = rowIndex++;
+        const afterRow = () => {
+          processed++;
+          if (processed % UI_YIELD_EVERY === 0) {
+            parser.pause();
+            setTimeout(() => parser.resume(), 0);
+          }
+        };
 
-        if (processed % UI_YIELD_EVERY === 0) {
-          parser.pause();
-          setTimeout(() => parser.resume(), 0);
+        try {
+          const maybePromise = onRow(row, currentIndex);
+          if (maybePromise && typeof (maybePromise as Promise<void>).then === 'function') {
+            parser.pause();
+            (maybePromise as Promise<void>)
+              .then(() => {
+                afterRow();
+                parser.resume();
+              })
+              .catch((error) => {
+                parser.abort();
+                reject(error);
+              });
+            return;
+          }
+
+          afterRow();
+        } catch (error) {
+          parser.abort();
+          reject(error);
         }
       },
       complete: () => resolve(),
@@ -110,27 +130,29 @@ export const compareCsvData = async (
   file2: ParsedFile, // Target / New
   config: ComparisonConfig,
   onProgress: (progress: number, message: string) => void
-): Promise<{ diffs: DiffRow[]; stats: ComparisonStats }> => {
+): Promise<{ sessionId: string; stats: ComparisonStats }> => {
   const { keyColumns, compareColumns, fuzzyNumberMatch } = config;
+  const sessionId = createComparisonSession();
 
-  const diffs: DiffRow[] = [];
+  const FLUSH_SIZE = 1000;
+  let pendingRows: DiffRow[] = [];
+  let flushChain: Promise<void> = Promise.resolve();
+  const flushPendingRows = async () => {
+    if (!pendingRows.length) {
+      return;
+    }
+    const rowsToFlush = pendingRows;
+    pendingRows = [];
+
+    flushChain = flushChain.then(() => appendDiffRows(sessionId, rowsToFlush));
+    await flushChain;
+  };
 
   const file1Map = new Map<string, string[][]>();
   const totalOperations = Math.max(1, file1.rowCount + file2.rowCount);
   let processedOps = 0;
-  let resultTruncated = false;
-
   const pushDiff = (diff: DiffRow) => {
-    if (diff.status === RowStatus.IDENTICAL) {
-      return;
-    }
-
-    if (diffs.length < MAX_STORED_RESULTS) {
-      diffs.push(diff);
-      return;
-    }
-
-    resultTruncated = true;
+    pendingRows.push(diff);
   };
 
   const buildDisplayRow = (
@@ -200,6 +222,11 @@ export const compareCsvData = async (
       if (exactMatchIndex >= 0) {
         bucket.splice(exactMatchIndex, 1);
         identicalCount++;
+        pushDiff({
+          id: uniqueId,
+          status: RowStatus.IDENTICAL,
+          data: row2,
+        });
       } else {
         const oldValues = bucket.pop() || [];
         const changes: CellChange[] = compareColumns
@@ -225,6 +252,9 @@ export const compareCsvData = async (
     }
 
     processedOps++;
+    if (pendingRows.length >= FLUSH_SIZE) {
+      return flushPendingRows();
+    }
     if (rowIndex % 2000 === 0) {
       const progress = Math.round((processedOps / totalOperations) * 100);
       onProgress(Math.min(90, progress), `比較中 (${Math.min(rowIndex + 1, file2.rowCount)}/${file2.rowCount})...`);
@@ -242,6 +272,10 @@ export const compareCsvData = async (
         status: RowStatus.REMOVED,
         data: buildDisplayRow(key, rows[i]),
       });
+
+      if (pendingRows.length >= FLUSH_SIZE) {
+        await flushPendingRows();
+      }
     }
 
     removedLoopCounter++;
@@ -258,46 +292,11 @@ export const compareCsvData = async (
     added: addedCount,
     removed: removedCount,
     modified: modifiedCount,
-    displayed: diffs.length,
-    resultTruncated,
-    identicalRowsOmitted: identicalCount > 0,
   };
 
+  await flushPendingRows();
+  await flushChain;
+
   onProgress(100, '完了！');
-  return { diffs, stats };
-};
-
-export const exportDiffToCsv = (diffs: DiffRow[], allHeaders: string[]) => {
-  // Flatten the data for export
-  const exportData = diffs.map(diff => {
-    const row: any = {
-      _STATUS: diff.status,
-    };
-    
-    allHeaders.forEach(header => {
-      if (diff.status === RowStatus.MODIFIED) {
-        const change = diff.changes?.find(c => c.column === header);
-        if (change) {
-          row[header] = `${change.oldValue} -> ${change.newValue}`;
-        } else {
-          row[header] = diff.data[header];
-        }
-      } else {
-        row[header] = diff.data[header];
-      }
-    });
-    return row;
-  });
-
-  const csv = Papa.unparse(exportData);
-  const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
-  const link = document.createElement('a');
-  const url = URL.createObjectURL(blob);
-  link.setAttribute('href', url);
-  link.setAttribute('download', 'comparison_result.csv');
-  link.style.visibility = 'hidden';
-  document.body.appendChild(link);
-  link.click();
-  document.body.removeChild(link);
-  URL.revokeObjectURL(url);
+  return { sessionId, stats };
 };

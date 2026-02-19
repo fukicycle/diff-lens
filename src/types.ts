@@ -41,9 +41,18 @@ export interface ComparisonStats {
   added: number;
   removed: number;
   modified: number;
-  displayed: number;
-  resultTruncated: boolean;
-  identicalRowsOmitted: boolean;
 }
+
+export interface ComparisonResultData {
+  sessionId: string;
+  stats: ComparisonStats;
+  config: ComparisonConfig;
+  allHeaders: string[];
+  file1Name: string;
+  file2Name: string;
+  createdAt: number;
+}
+
+export type ComparisonSessionMeta = ComparisonResultData;
 
 export type AppStep = 'UPLOAD' | 'CONFIG' | 'RESULT';

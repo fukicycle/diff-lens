@@ -1,12 +1,12 @@
-import React, { useState, useMemo } from 'react';
+import React, { useEffect, useState } from 'react';
 import { DiffRow, RowStatus, ComparisonStats, ComparisonConfig } from '../types';
 import { Button } from './ui/Button';
-import { exportDiffToCsv } from '../utils/csvProcessor';
+import { countDiffRows, exportSessionToCsv, queryDiffRows } from '../utils/diffStore';
 import { Download, Filter, ArrowLeft, CheckCircle2, PlusCircle, MinusCircle, AlertTriangle } from 'lucide-react';
 import { clsx } from 'clsx';
 
 interface ComparisonResultProps {
-  diffs: DiffRow[];
+  sessionId: string;
   stats: ComparisonStats;
   config: ComparisonConfig;
   allHeaders: string[];
@@ -19,6 +19,14 @@ const STATUS_LABELS = {
   [RowStatus.REMOVED]: '削除',
   [RowStatus.MODIFIED]: '変更',
 };
+
+const EXPORT_OPTIONS: Array<{ value: RowStatus | 'ALL'; label: string }> = [
+  { value: 'ALL', label: '全件' },
+  { value: RowStatus.IDENTICAL, label: '一致のみ' },
+  { value: RowStatus.ADDED, label: '追加のみ' },
+  { value: RowStatus.REMOVED, label: '削除のみ' },
+  { value: RowStatus.MODIFIED, label: '変更のみ' },
+];
 
 interface StatCardProps extends React.ButtonHTMLAttributes<HTMLButtonElement> {
   label: string;
@@ -45,20 +53,59 @@ const StatCard = ({ label, value, color, icon: Icon, active, onClick, ...props }
   </button>
 );
 
-export const ComparisonResult: React.FC<ComparisonResultProps> = ({ diffs, stats, config, allHeaders, onReset }) => {
+export const ComparisonResult: React.FC<ComparisonResultProps> = ({ sessionId, stats, config, allHeaders, onReset }) => {
   const [filter, setFilter] = useState<RowStatus | 'ALL'>('ALL');
   const [searchTerm, setSearchTerm] = useState('');
+  const [rows, setRows] = useState<DiffRow[]>([]);
+  const [currentPage, setCurrentPage] = useState(1);
+  const [pageSize, setPageSize] = useState(500);
+  const [hasMore, setHasMore] = useState(false);
+  const [totalMatched, setTotalMatched] = useState(0);
+  const [isLoading, setIsLoading] = useState(false);
+  const [isExporting, setIsExporting] = useState(false);
+  const [exportFilter, setExportFilter] = useState<RowStatus | 'ALL'>('ALL');
 
-  const filteredDiffs = useMemo(() => {
-    return diffs.filter(diff => {
-      const matchesFilter = filter === 'ALL' || diff.status === filter;
-      const matchesSearch = searchTerm === '' || 
-        Object.values(diff.data).some(val => 
-          String(val).toLowerCase().includes(searchTerm.toLowerCase())
-        );
-      return matchesFilter && matchesSearch;
-    });
-  }, [diffs, filter, searchTerm]);
+  const totalPages = Math.max(1, Math.ceil(totalMatched / pageSize));
+
+  const loadRows = async (page: number, size: number) => {
+    setIsLoading(true);
+    try {
+      const offset = (page - 1) * size;
+      const result = await queryDiffRows({
+        sessionId,
+        filter,
+        searchTerm,
+        offset,
+        limit: size,
+      });
+
+      setRows(result.rows);
+      setHasMore(result.hasMore);
+    } finally {
+      setIsLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    void loadRows(currentPage, pageSize);
+  }, [sessionId, filter, searchTerm, currentPage, pageSize]);
+
+  useEffect(() => {
+    const loadCount = async () => {
+      const count = await countDiffRows({
+        sessionId,
+        filter,
+        searchTerm,
+      });
+      setTotalMatched(count);
+      const maxPage = Math.max(1, Math.ceil(count / pageSize));
+      if (currentPage > maxPage) {
+        setCurrentPage(maxPage);
+      }
+    };
+
+    void loadCount();
+  }, [sessionId, filter, searchTerm, pageSize, currentPage]);
 
   const getRowStyle = (status: RowStatus) => {
     switch (status) {
@@ -100,14 +147,34 @@ export const ComparisonResult: React.FC<ComparisonResultProps> = ({ diffs, stats
         <div className="flex flex-col md:flex-row justify-between items-start md:items-center gap-4">
           <div>
             <h2 className="text-2xl font-bold text-slate-900">比較結果</h2>
-            <p className="text-slate-500 text-sm">全 {stats.total} 行（表示中 {stats.displayed} 行）</p>
+            <p className="text-slate-500 text-sm">全 {stats.total} 行（条件一致 {totalMatched} 行）</p>
           </div>
           <div className="flex gap-3">
             <Button variant="outline" onClick={onReset} className="gap-2">
               <ArrowLeft className="w-4 h-4" /> 新しい比較
             </Button>
-            <Button onClick={() => exportDiffToCsv(diffs, allHeaders)} className="gap-2">
-              <Download className="w-4 h-4" /> CSVエクスポート
+            <select
+              value={exportFilter}
+              onChange={(e) => setExportFilter(e.target.value as RowStatus | 'ALL')}
+              className="px-3 py-2 border border-slate-300 rounded-lg bg-white focus:ring-2 focus:ring-primary focus:border-transparent outline-none"
+            >
+              {EXPORT_OPTIONS.map((option) => (
+                <option key={option.value} value={option.value}>{option.label}</option>
+              ))}
+            </select>
+            <Button
+              onClick={async () => {
+                setIsExporting(true);
+                try {
+                  await exportSessionToCsv(sessionId, allHeaders, config, exportFilter);
+                } finally {
+                  setIsExporting(false);
+                }
+              }}
+              className="gap-2"
+              disabled={isExporting}
+            >
+              <Download className="w-4 h-4" /> {isExporting ? 'エクスポート中...' : 'CSVエクスポート'}
             </Button>
           </div>
         </div>
@@ -119,7 +186,10 @@ export const ComparisonResult: React.FC<ComparisonResultProps> = ({ diffs, stats
             color="slate" 
             icon={Filter} 
             active={filter === 'ALL'} 
-            onClick={() => setFilter('ALL')} 
+            onClick={() => {
+              setFilter('ALL');
+              setCurrentPage(1);
+            }} 
           />
           <StatCard 
             label="一致" 
@@ -127,7 +197,10 @@ export const ComparisonResult: React.FC<ComparisonResultProps> = ({ diffs, stats
             color="slate" 
             icon={CheckCircle2} 
             active={filter === RowStatus.IDENTICAL} 
-            onClick={() => setFilter(RowStatus.IDENTICAL)} 
+            onClick={() => {
+              setFilter(RowStatus.IDENTICAL);
+              setCurrentPage(1);
+            }} 
           />
           <StatCard 
             label="追加" 
@@ -135,7 +208,10 @@ export const ComparisonResult: React.FC<ComparisonResultProps> = ({ diffs, stats
             color="green" 
             icon={PlusCircle} 
             active={filter === RowStatus.ADDED} 
-            onClick={() => setFilter(RowStatus.ADDED)} 
+            onClick={() => {
+              setFilter(RowStatus.ADDED);
+              setCurrentPage(1);
+            }} 
           />
           <StatCard 
             label="削除" 
@@ -143,7 +219,10 @@ export const ComparisonResult: React.FC<ComparisonResultProps> = ({ diffs, stats
             color="red" 
             icon={MinusCircle} 
             active={filter === RowStatus.REMOVED} 
-            onClick={() => setFilter(RowStatus.REMOVED)} 
+            onClick={() => {
+              setFilter(RowStatus.REMOVED);
+              setCurrentPage(1);
+            }} 
           />
           <StatCard 
             label="変更" 
@@ -151,30 +230,41 @@ export const ComparisonResult: React.FC<ComparisonResultProps> = ({ diffs, stats
             color="yellow" 
             icon={AlertTriangle} 
             active={filter === RowStatus.MODIFIED} 
-            onClick={() => setFilter(RowStatus.MODIFIED)} 
+            onClick={() => {
+              setFilter(RowStatus.MODIFIED);
+              setCurrentPage(1);
+            }} 
           />
         </div>
 
-        <div>
+        <div className="flex flex-col md:flex-row gap-3 md:items-center md:justify-between">
           <input
             type="text"
             placeholder="結果を検索..."
             value={searchTerm}
-            onChange={(e) => setSearchTerm(e.target.value)}
+            onChange={(e) => {
+              setSearchTerm(e.target.value);
+              setCurrentPage(1);
+            }}
             className="w-full md:w-1/3 px-4 py-2 border border-slate-300 rounded-lg focus:ring-2 focus:ring-primary focus:border-transparent outline-none"
           />
-        </div>
 
-        {(stats.identicalRowsOmitted || stats.resultTruncated) && (
-          <div className="rounded-lg border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-800">
-            {stats.identicalRowsOmitted && (
-              <p>巨大CSV対応のため、一致行（IDENTICAL）はメモリ節約のため保持せず件数のみ集計しています。</p>
-            )}
-            {stats.resultTruncated && (
-              <p>表示件数が上限に達したため、一部の差分行は表示を省略しています（統計値は全件集計済み）。</p>
-            )}
+          <div className="flex items-center gap-2 text-sm text-slate-600">
+            <span>表示件数</span>
+            <select
+              value={pageSize}
+              onChange={(e) => {
+                setPageSize(Number(e.target.value));
+                setCurrentPage(1);
+              }}
+              className="px-3 py-2 border border-slate-300 rounded-lg bg-white focus:ring-2 focus:ring-primary focus:border-transparent outline-none"
+            >
+              <option value={100}>100件</option>
+              <option value={500}>500件</option>
+              <option value={1000}>1000件</option>
+            </select>
           </div>
-        )}
+        </div>
       </div>
 
       {/* Table - Scrollable Area */}
@@ -198,8 +288,8 @@ export const ComparisonResult: React.FC<ComparisonResultProps> = ({ diffs, stats
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100">
-              {filteredDiffs.length > 0 ? (
-                filteredDiffs.map((diff) => (
+              {rows.length > 0 ? (
+                rows.map((diff) => (
                   <tr key={diff.id} className={getRowStyle(diff.status)}>
                     <td className="p-3 whitespace-nowrap">
                       <span className={clsx(
@@ -222,12 +312,45 @@ export const ComparisonResult: React.FC<ComparisonResultProps> = ({ diffs, stats
               ) : (
                 <tr>
                   <td colSpan={allHeaders.length + 1} className="p-12 text-center text-slate-500">
-                    条件に一致する行はありません。
+                    {isLoading ? '読み込み中...' : '条件に一致する行はありません。'}
                   </td>
                 </tr>
               )}
             </tbody>
           </table>
+          <div className="sticky bottom-0 bg-white/95 border-t border-slate-200 p-3 flex items-center justify-between">
+            <span className="text-sm text-slate-600">ページ {currentPage} / {totalPages}</span>
+            <div className="flex items-center gap-2">
+              <Button
+                variant="outline"
+                onClick={() => setCurrentPage(1)}
+                disabled={isLoading || currentPage === 1}
+              >
+                最初
+              </Button>
+              <Button
+                variant="outline"
+                onClick={() => setCurrentPage((prev) => Math.max(1, prev - 1))}
+                disabled={isLoading || currentPage === 1}
+              >
+                前へ
+              </Button>
+              <Button
+                variant="outline"
+                onClick={() => setCurrentPage((prev) => prev + 1)}
+                disabled={isLoading || !hasMore || currentPage >= totalPages}
+              >
+                次へ
+              </Button>
+              <Button
+                variant="outline"
+                onClick={() => setCurrentPage(totalPages)}
+                disabled={isLoading || currentPage >= totalPages}
+              >
+                最後
+              </Button>
+            </div>
+          </div>
         </div>
       </div>
     </div>

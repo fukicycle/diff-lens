@@ -1,23 +1,42 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { FileUpload } from './components/FileUpload';
 import { ConfigPanel } from './components/ConfigPanel';
 import { ComparisonResult } from './components/ComparisonResult';
 import { ProgressModal } from './components/ProgressModal';
-import { ParsedFile, ComparisonConfig, DiffRow, ComparisonStats, AppStep } from './types';
+import { ParsedFile, ComparisonConfig, ComparisonResultData, ComparisonSessionMeta, AppStep } from './types';
 import { compareCsvData } from './utils/csvProcessor';
+import { deleteSession, listSessionMetas, saveSessionMeta } from './utils/diffStore';
 import { ScanSearch } from 'lucide-react';
+import { SessionHistory } from './components/SessionHistory';
 
 const App: React.FC = () => {
   const [step, setStep] = useState<AppStep>('UPLOAD');
   const [file1, setFile1] = useState<ParsedFile | null>(null);
   const [file2, setFile2] = useState<ParsedFile | null>(null);
-  const [config, setConfig] = useState<ComparisonConfig | null>(null);
-  const [results, setResults] = useState<{ diffs: DiffRow[]; stats: ComparisonStats } | null>(null);
+  const [results, setResults] = useState<ComparisonResultData | null>(null);
+  const [sessions, setSessions] = useState<ComparisonSessionMeta[]>([]);
+  const [isHistoryLoading, setIsHistoryLoading] = useState(false);
   
   // Progress State
   const [isProcessing, setIsProcessing] = useState(false);
   const [progress, setProgress] = useState(0);
   const [progressMessage, setProgressMessage] = useState('');
+
+  const loadSessionHistory = async () => {
+    setIsHistoryLoading(true);
+    try {
+      const history = await listSessionMetas(50);
+      setSessions(history);
+    } catch (error) {
+      console.error('Failed to load session history:', error);
+    } finally {
+      setIsHistoryLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    void loadSessionHistory();
+  }, []);
 
   const handleFilesParsed = (f1: ParsedFile, f2: ParsedFile) => {
     setFile1(f1);
@@ -28,7 +47,6 @@ const App: React.FC = () => {
   const handleConfigConfirmed = async (cfg: ComparisonConfig) => {
     if (!file1 || !file2) return;
     
-    setConfig(cfg);
     setIsProcessing(true);
     setProgress(0);
     setProgressMessage('準備中...');
@@ -42,8 +60,21 @@ const App: React.FC = () => {
         setProgress(prog);
         setProgressMessage(msg);
       });
+
+      const sessionMeta: ComparisonResultData = {
+        sessionId: result.sessionId,
+        stats: result.stats,
+        config: cfg,
+        allHeaders: file1.headers,
+        file1Name: file1.name,
+        file2Name: file2.name,
+        createdAt: Date.now(),
+      };
+
+      await saveSessionMeta(sessionMeta);
       
-      setResults(result);
+      setResults(sessionMeta);
+      await loadSessionHistory();
       setStep('RESULT');
     } catch (error) {
       console.error("Comparison failed:", error);
@@ -57,8 +88,25 @@ const App: React.FC = () => {
     setStep('UPLOAD');
     setFile1(null);
     setFile2(null);
-    setConfig(null);
     setResults(null);
+  };
+
+  const handleOpenSession = (session: ComparisonSessionMeta) => {
+    setResults(session);
+    setStep('RESULT');
+  };
+
+  const handleDeleteSession = async (sessionId: string) => {
+    try {
+      await deleteSession(sessionId);
+      if (results?.sessionId === sessionId) {
+        handleReset();
+      }
+      await loadSessionHistory();
+    } catch (error) {
+      console.error('Failed to delete session:', error);
+      alert('履歴の削除に失敗しました。');
+    }
   };
 
   return (
@@ -94,6 +142,12 @@ const App: React.FC = () => {
         {step === 'UPLOAD' && (
           <div className="flex-1 overflow-y-auto">
             <FileUpload onFilesParsed={handleFilesParsed} />
+            <SessionHistory
+              sessions={sessions}
+              loading={isHistoryLoading}
+              onOpen={handleOpenSession}
+              onDelete={(sessionId) => void handleDeleteSession(sessionId)}
+            />
           </div>
         )}
 
@@ -108,12 +162,12 @@ const App: React.FC = () => {
           </div>
         )}
 
-        {step === 'RESULT' && results && config && file1 && (
+        {step === 'RESULT' && results && (
           <ComparisonResult 
-            diffs={results.diffs} 
+            sessionId={results.sessionId}
             stats={results.stats} 
-            config={config}
-            allHeaders={file1.headers} // Assuming headers are similar, using file1's superset usually
+            config={results.config}
+            allHeaders={results.allHeaders}
             onReset={handleReset}
           />
         )}
