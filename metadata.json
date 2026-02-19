@@ -1,0 +1,4 @@
+{
+  "name": "CSV Diff Master",
+  "description": "Github Pagesで動作する強力なクライアントサイドCSV比較ツール。カラム単位での比較や曖昧一致に対応しています。"
+}
